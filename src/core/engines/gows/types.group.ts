@@ -101,6 +101,7 @@ export interface GroupInfoFull {
   IsAnnounce: boolean; // specifies whether only admins can send messages in the group
   Participants: GOWSGroupParticipant[];
   MemberAddMode: string; // all_member_add | admin_add
+  MemberShareHistoryMode: string; // all_member_share | admin_share
   IsJoinApprovalRequired: boolean;
 }
 
@@ -128,4 +129,12 @@ export interface GroupJoinRequestEvent {
 export interface GOWSGroupParticipantRequest {
   JID: JID;
   RequestedAt: string;
+}
+
+// GetGroupMemberLabels RPC result item
+export interface GOWSGroupMemberLabel {
+  groupJid: JID;
+  memberJid: JID; // LID in LID-addressed groups, phone number otherwise
+  label: string;
+  timestamp: string;
 }

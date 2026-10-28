@@ -31,6 +31,15 @@ function ReplyToProperty() {
   });
 }
 
+function MentionsProperty() {
+  return ApiProperty({
+    description:
+      'Chat IDs to mention in the message. Use ["all"] to mention all participants in a group.',
+    example: null,
+    required: false,
+  });
+}
+
 function GeneratedMessageIdProperty() {
   return ApiProperty({
     description: 'Pre-generated message id',
@@ -66,6 +75,7 @@ export function VideoQualityApiProperty() {
 export {
   ChatIdProperty,
   GeneratedMessageIdProperty,
+  MentionsProperty,
   MessageIdOnlyProperty,
   MessageIdProperty,
   ReplyToProperty,

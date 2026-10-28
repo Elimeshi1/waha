@@ -43,6 +43,7 @@ import type {
 } from '@adiwajshing/baileys/lib/Types';
 import { ILogger } from '@adiwajshing/baileys/lib/Utils/logger';
 import { isLidUser } from '@adiwajshing/baileys/lib/WABinary/jid-utils';
+import { LidMappingKeyStore } from '@waha/core/engines/noweb/LidMappingKeyStore';
 import { UnprocessableEntityException } from '@nestjs/common';
 import { parseMessageCapping } from '@waha/core/abc/capping';
 import {
@@ -59,6 +60,8 @@ import {
   ToGroupV2ParticipantsJoinRequestEvent,
   ToGroupV2Participants,
   ToGroupV2UpdateEvent,
+  ToGroupParticipantTag,
+  ToGroupV2ParticipantsTagEvent,
 } from '@waha/core/engines/noweb/groups.noweb';
 import { sendButtonMessage } from '@waha/core/engines/noweb/noweb.buttons';
 import {
@@ -67,6 +70,7 @@ import {
 } from '@waha/core/engines/noweb/noweb.newsletter';
 import { NowebAuthFactoryCore } from '@waha/core/engines/noweb/NowebAuthFactoryCore';
 import { NowebInMemoryStore } from '@waha/core/engines/noweb/store/NowebInMemoryStore';
+import { NoLastMessageInChatException } from '@waha/core/engines/noweb/noweb.exceptions';
 import { NotImplementedByEngineError } from '@waha/core/exceptions';
 import { toVcardV3 } from '@waha/core/vcard';
 import { createAgentProxy } from '@waha/core/helpers.proxy';
@@ -89,6 +93,7 @@ import {
   jidsFromKey,
   toCusFormat,
   toJID,
+  isJidGroup,
 } from '@waha/core/utils/jids';
 import {
   ACK_DELIVERED,
@@ -177,9 +182,12 @@ import {
   GroupParticipant,
   ParticipantsRequest,
   SettingsMemberAddMode,
+  SettingsMemberShareHistoryMode,
   SettingsMembershipApproval,
   SettingsSecurityChangeInfo,
+  GroupParticipantTag,
 } from '@waha/structures/groups.dto';
+import { GroupV2ParticipantsTagEvent } from '@waha/structures/groups.events.dto';
 import {
   Label,
   LabelChatAssociation,
@@ -246,6 +254,7 @@ import {
   share,
   Subscription,
   tap,
+  Subject,
 } from 'rxjs';
 import { debounceTime, map } from 'rxjs/operators';
 
@@ -259,6 +268,7 @@ import {
   IsEditedMessage,
   IsHistorySyncNotification,
   IsSecretEncryptedMessageEdit,
+  IsGroupMemberTagMessage,
 } from '@waha/core/utils/pwa';
 import {
   decryptSecretEncryptedMessageEditProto,
@@ -408,7 +418,7 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
 
   getSocketConfig(agents: Agents | undefined, state): Partial<SocketConfig> {
     // Detect browser
-    let browser = ['Ubuntu', 'Chrome', '22.04.4'] as WABrowserDescription;
+    let browser = ['Ubuntu', 'Chrome', '22.0.4'] as WABrowserDescription;
     let deviceName =
       this.sessionConfig?.client?.deviceName ?? WAHA_CLIENT_DEVICE_NAME;
     let browserName =
@@ -416,7 +426,7 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
     if (browserName && !deviceName) {
       browser = Browsers.appropriate(browserName);
     } else if (!browserName && deviceName) {
-      browser = [deviceName, 'Chrome', '22.04.4'];
+      browser = [deviceName, 'Chrome', '22.0.4'];
     } else if (browserName && deviceName) {
       switch (deviceName) {
         case 'Mac OS':
@@ -470,6 +480,8 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
         this.sessionStore,
         this.name,
       );
+      const keys = new LidMappingKeyStore(store.state.keys);
+      keys.lids$.subscribe((lids) => this.store.saveLids(lids));
       /** caching makes the store faster to send/recv messages */
       // We pass our own cache (rather than letting makeCacheableSignalKeyStore
       // create a private one) so flushSignalKeyCaches() can clear it after a
@@ -484,7 +496,7 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
         useClones: false,
       });
       store.state.keys = makeCacheableSignalKeyStore(
-        store.state.keys,
+        keys,
         this.engineLogger,
         this.signalKeyCache as any,
       );
@@ -993,6 +1005,8 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
     }
   }
 
+  private myMemberTag$ = new Subject<GroupV2ParticipantsTagEvent>();
+
   getSessionMeInfo(): MeInfo | null {
     const me = this.sock?.authState?.creds?.me;
     if (!me) {
@@ -1189,6 +1203,10 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
     const options = {
       messageId: this.generateMessageID(),
     };
+    if (isJidNewsletter(jid)) {
+      // Newsletter deletes reuse the original message ID
+      options.messageId = key.id;
+    }
     return this.sock.sendMessage(jid, { delete: key }, options);
   }
 
@@ -1908,6 +1926,9 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
   ): Promise<any> {
     const jid = await this.hooks.wid.chat.promise(chatId, 'chatsPutArchive');
     const messages = await this.store.getMessagesByJid(jid, {}, { limit: 1 });
+    if (messages.length === 0) {
+      throw new NoLastMessageInChatException(chatId);
+    }
     return await this.sock.chatModify(
       { archive: archive, lastMessages: messages },
       jid,
@@ -1928,6 +1949,9 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
   public async chatsUnreadChat(chatId: string): Promise<any> {
     const jid = await this.hooks.wid.chat.promise(chatId, 'chatsUnreadChat');
     const messages = await this.store.getMessagesByJid(jid, {}, { limit: 1 });
+    if (messages.length === 0) {
+      throw new NoLastMessageInChatException(chatId);
+    }
     return await this.sock.chatModify(
       { markRead: false, lastMessages: messages },
       jid,
@@ -1975,6 +1999,8 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
       color: label.color,
       deleted: false,
       predefinedId: undefined,
+      type: label.type,
+      isActive: label.isActive,
     };
     await this.sock.addLabel(undefined, labelAction);
     return label;
@@ -2028,6 +2054,8 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
       name: label.name,
       color: color,
       colorHex: Label.toHex(color),
+      type: label.type,
+      isActive: label.isActive,
     };
   }
 
@@ -2050,6 +2078,7 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
   @Activity()
   public async upsertContact(chatId: string, body: ContactUpdateBody) {
     const jid = await this.hooks.wid.chat.promise(chatId, 'upsertContact');
+    const lid = await this.resolveContactLid(jid);
     let fullName = body.firstName;
     if (body.lastName) {
       fullName = `${body.firstName} ${body.lastName}`;
@@ -2057,16 +2086,26 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
     const action = {
       fullName: fullName,
       firstName: body.firstName,
+      lidJid: lid ?? undefined,
       saveOnPrimaryAddressbook: true,
     };
     await this.sock.addOrEditContact(jid, action);
-    const updates: Partial<Contact>[] = [
-      {
-        id: jid,
-        name: fullName,
-      },
-    ];
-    this.sock.ev.emit('contacts.update', updates);
+    const update: Partial<Contact> = {
+      id: jid,
+      name: fullName,
+    };
+    if (lid) {
+      update.lid = lid;
+    }
+    this.sock.ev.emit('contacts.update', [update]);
+  }
+
+  private async resolveContactLid(pn: string): Promise<string | null> {
+    const lid = await this.sock.signalRepository.lidMapping.getLIDForPN(pn);
+    if (!lid) {
+      return null;
+    }
+    return jidNormalizedUser(lid);
   }
 
   async getContact(query: ContactQuery) {
@@ -2259,6 +2298,77 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
   public async setMemberAddMode(id, value) {
     const mode = value ? 'all_member_add' : 'admin_add';
     return await this.sock.groupMemberAddMode(id, mode);
+  }
+
+  public async getMemberShareHistoryMode(
+    id: string,
+  ): Promise<SettingsMemberShareHistoryMode> {
+    const group = await this.getGroup(id);
+    return { membersCanShareHistory: !!group.memberShareHistoryMode };
+  }
+
+  @Activity()
+  public async setMemberShareHistoryMode(
+    id: string,
+    value: boolean,
+  ): Promise<boolean> {
+    const mode = value ? 'all_member_share' : 'admin_share';
+    await this.sock.groupMemberShareHistoryMode(id, mode);
+    return true;
+  }
+
+  public async getGroupParticipantTags(
+    id: string,
+  ): Promise<GroupParticipantTag[]> {
+    const tags = await this.store.getGroupMemberTags(toJID(id));
+    return tags.map(ToGroupParticipantTag);
+  }
+
+  public async getGroupParticipantTag(
+    id: string,
+    participantId: string,
+  ): Promise<GroupParticipantTag> {
+    const tag = await this.store.getGroupMemberTag(
+      toJID(id),
+      toJID(participantId),
+    );
+    if (!tag) {
+      return {
+        id: toCusFormat(participantId),
+        tag: null,
+        timestamp: null,
+      };
+    }
+    return ToGroupParticipantTag(tag);
+  }
+
+  protected getMyParticipantId(me: MeInfo): string {
+    return me.lid ?? me.id;
+  }
+
+  @Activity()
+  public async setGroupMemberTag(id: string, tag: string): Promise<boolean> {
+    const groupId = toJID(id);
+    await this.sock.updateMemberLabel(groupId, tag);
+    // Own sends are not echoed back, keep the store and the event in sync here
+    const me = this.getSessionMeInfo();
+    const memberId = this.getMyParticipantId(me);
+    const timestamp = Math.floor(Date.now() / 1000);
+    await this.store.saveGroupMemberTag({
+      id: null,
+      groupId: groupId,
+      memberId: toJID(memberId),
+      tag: tag,
+      timestamp: timestamp,
+    });
+    this.myMemberTag$.next({
+      group: { id: id },
+      participant: { id: memberId, pn: me.id },
+      tag: tag || null,
+      timestamp: timestamp,
+      _data: null,
+    });
+    return true;
   }
 
   public async getMembershipApprovalMode(
@@ -2956,6 +3066,16 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
       }),
     );
     this.events2.get(WAHAEvents.MESSAGE_EDITED).switch(messagesEdited$);
+
+    // Group member tags
+    const groupV2ParticipantsTag$ = messagesUpsert$.pipe(
+      filter((message) => isJidGroup(message.key?.remoteJid)),
+      filter((message) => IsGroupMemberTagMessage(message.message)),
+      map(ToGroupV2ParticipantsTagEvent),
+    );
+    this.events2
+      .get(WAHAEvents.GROUP_V2_PARTICIPANTS_TAG)
+      .switch(merge(groupV2ParticipantsTag$, this.myMemberTag$));
 
     //
     // Message Reactions
@@ -3838,14 +3958,40 @@ export class WhatsappSessionNoWebCore extends WhatsappSession {
       const key = parseMessageIdSerialized(request.reply_to, true);
       quoted = await this.store.loadMessage(jid, key.id);
     }
-    const chat = await this.store.getChat(jid);
+    const ephemeralExpiration = await this.getEphemeralExpiration(jid);
     const messageId = request.id ? request.id : this.generateMessageID();
     this.hooks.message.sent.call(messageId);
     return {
       quoted: quoted,
-      ephemeralExpiration: chat?.ephemeralExpiration,
+      ephemeralExpiration: ephemeralExpiration,
       messageId: messageId,
     };
+  }
+
+  private async getEphemeralExpiration(
+    jid: string,
+  ): Promise<number | undefined> {
+    const chat = await this.store.getChat(jid);
+    if (chat?.ephemeralExpiration) {
+      return chat.ephemeralExpiration;
+    }
+
+    // Nothing found for the chat, check by alt
+    if (this.store instanceof NowebInMemoryStore) {
+      return undefined;
+    }
+    let altJid: string | null = null;
+    if (isPnUser(jid)) {
+      altJid = await this.store.findLidByPN(jid);
+    } else if (isLidUser(jid)) {
+      altJid = await this.store.findPNByLid(jid);
+    }
+
+    if (!altJid) {
+      return undefined;
+    }
+    const altChat = await this.store.getChat(altJid);
+    return altChat?.ephemeralExpiration ?? undefined;
   }
 
   protected getLinkPreview(request): any {
@@ -3882,6 +4028,16 @@ function hasPath(url: string) {
     return false;
   }
 }
+
+// Definitive download failures - retrying would only send another re-upload receipt to the phone
+const NON_RETRIABLE_DOWNLOAD_MEDIA_STATUSES: Set<number> = new Set([
+  403, // CDN forbidden
+  404, // CDN not found / phone: NOT_FOUND
+  408, // phone did not answer the re-upload request in time
+  410, // CDN gone
+  412, // phone: DECRYPTION_ERROR
+  418, // phone: GENERAL_ERROR
+]);
 
 export class NOWEBEngineMediaProcessor implements IMediaEngineProcessor<any> {
   private readonly logger: ILogger;
@@ -3935,21 +4091,44 @@ export class NOWEBEngineMediaProcessor implements IMediaEngineProcessor<any> {
       content.url = null;
     }
 
+    // Baileys unwraps hydratedTemplate only, so download the interactive template header as a plain media message
+    const header = extractMessageContent(message.message)?.templateMessage
+      ?.interactiveMessageTemplate?.header;
+    if (header) {
+      message = {
+        key: message.key,
+        message: lodash.pick(header, [
+          'imageMessage',
+          'videoMessage',
+          'documentMessage',
+        ]),
+      };
+    }
+
     // Use 'stream' mode instead of 'buffer' to fix 0-byte audio files
     // 'buffer' mode silently returns empty buffer for audio/voice messages
     // See: https://github.com/devlikeapro/waha/issues/1996
-    const stream = await downloadMediaMessage(
-      message,
-      'stream',
-      {},
-      {
-        logger: this.logger,
-        reuploadRequest: this.session.sock.updateMediaMessage,
-      },
-    ).finally(() => {
+    let stream;
+    try {
+      stream = await downloadMediaMessage(
+        message,
+        'stream',
+        {},
+        {
+          logger: this.logger,
+          reuploadRequest: this.session.sock.updateMediaMessage,
+        },
+      );
+    } catch (err) {
+      if (NON_RETRIABLE_DOWNLOAD_MEDIA_STATUSES.has(err?.output?.statusCode)) {
+        // Retrying won't help and would send yet another re-upload receipt to the phone
+        err.nonRetriable = true;
+      }
+      throw err;
+    } finally {
       // Set url back in case we removed it
       content.url = url;
-    });
+    }
     const chunks: Buffer[] = [];
     for await (const chunk of stream) {
       chunks.push(chunk);
@@ -3958,8 +4137,8 @@ export class NOWEBEngineMediaProcessor implements IMediaEngineProcessor<any> {
   }
 
   getFilename(message: any): string | null {
-    const content = extractMessageContent(message.message);
-    return content?.documentMessage?.fileName || null;
+    const content = extractMediaContent(message.message);
+    return content?.fileName || null;
   }
 }
 

@@ -12,6 +12,7 @@ import {
   isJidNewsletter,
   isNullJid,
   JidFilter,
+  toCusFormat,
 } from '@waha/core/utils/jids';
 import {
   Channel,
@@ -111,9 +112,11 @@ import {
   GroupJoinRequest,
   GroupJoinRequestResult,
   GroupParticipant,
+  GroupParticipantTag,
   GroupsListFields,
   ParticipantsRequest,
   SettingsMemberAddMode,
+  SettingsMemberShareHistoryMode,
   SettingsMembershipApproval,
   SettingsSecurityChangeInfo,
 } from '../../structures/groups.dto';
@@ -1012,6 +1015,43 @@ export abstract class WhatsappSession {
     throw new NotImplementedByEngineError();
   }
 
+  public getGroupParticipantTags(id: string): Promise<GroupParticipantTag[]> {
+    throw new NotImplementedByEngineError();
+  }
+
+  public async getGroupParticipantTag(
+    id: string,
+    participantId: string,
+  ): Promise<GroupParticipantTag> {
+    participantId = toCusFormat(participantId);
+    const tags = await this.getGroupParticipantTags(id);
+    const found = tags.find((tag) => tag.id === participantId);
+    if (found) {
+      return found;
+    }
+    return {
+      id: participantId,
+      tag: null,
+      timestamp: null,
+    };
+  }
+
+  public getMyGroupParticipantTag(id: string): Promise<GroupParticipantTag> {
+    const me = this.getSessionMeInfo();
+    if (!me) {
+      throw new Error('Session is not connected, my id is unknown');
+    }
+    return this.getGroupParticipantTag(id, this.getMyParticipantId(me));
+  }
+
+  protected getMyParticipantId(me: MeInfo): string {
+    throw new NotImplementedByEngineError();
+  }
+
+  public setGroupMemberTag(id: string, tag: string): Promise<boolean> {
+    throw new NotImplementedByEngineError();
+  }
+
   public getInfoAdminsOnly(id): Promise<SettingsSecurityChangeInfo> {
     throw new NotImplementedByEngineError();
   }
@@ -1033,6 +1073,19 @@ export abstract class WhatsappSession {
   }
 
   public setMemberAddMode(id, value) {
+    throw new NotImplementedByEngineError();
+  }
+
+  public getMemberShareHistoryMode(
+    id: string,
+  ): Promise<SettingsMemberShareHistoryMode> {
+    throw new NotImplementedByEngineError();
+  }
+
+  public setMemberShareHistoryMode(
+    id: string,
+    value: boolean,
+  ): Promise<boolean> {
     throw new NotImplementedByEngineError();
   }
 
@@ -1311,8 +1364,8 @@ export function getGroupInviteLink(code: string) {
 }
 
 export function parseGroupInviteLink(link: string) {
-  // https://chat.whatsapp.com/123 => 123
-  return link.split('/').pop();
+  // https://chat.whatsapp.com/123?s=sw&p=a => 123
+  return parseInviteCode(link);
 }
 
 export function getChannelInviteLink(code: string) {
@@ -1321,8 +1374,13 @@ export function getChannelInviteLink(code: string) {
 
 export function parseChannelInviteLink(link: string): string {
   // https://www.whatsapp.com/channel/123 => 123
-  const code = link.split('/').pop();
-  return code;
+  return parseInviteCode(link);
+}
+
+function parseInviteCode(link: string): string {
+  // last path segment, without share tracking query params and hash
+  const path = link.split(/[?#]/)[0];
+  return path.split('/').pop();
 }
 
 export function getPublicUrlFromDirectPath(directPath: string) {

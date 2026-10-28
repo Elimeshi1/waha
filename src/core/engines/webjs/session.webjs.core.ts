@@ -23,11 +23,9 @@ import {
   ToGroupV2ParticipantsJoinRequestEvent,
   ToGroupV2ParticipantsEvent,
   ToGroupV2UpdateEvent,
+  ToGroupParticipantTag,
+  ToGroupV2ParticipantsTagEvent,
 } from '@waha/core/engines/webjs/groups.webjs';
-import {
-  TagChatstateToPresence,
-  TagPresenceToPresence,
-} from '@waha/core/engines/webjs/presence';
 import {
   WebjsChannelMessage,
   WebjsClientCore,
@@ -122,8 +120,10 @@ import {
   GroupSortField,
   ParticipantsRequest,
   SettingsMemberAddMode,
+  SettingsMemberShareHistoryMode,
   SettingsMembershipApproval,
   SettingsSecurityChangeInfo,
+  GroupParticipantTag,
 } from '@waha/structures/groups.dto';
 import { Label, LabelDTO, LabelID } from '@waha/structures/labels.dto';
 import { LidToPhoneNumber } from '@waha/structures/lids.dto';
@@ -209,7 +209,12 @@ import {
 } from 'whatsapp-web.js/src/structures';
 import { GetSerialized } from '@waha/core/utils/serialized';
 
-import { WAJSPresenceChatStateType, WebJSPresence } from './types';
+import {
+  WAJSPresenceChatStateType,
+  WebJSPresence,
+  WebJSPresenceUpdate,
+  WebJSGroupMemberTag,
+} from './types';
 import { WebJSAuthFactory } from './WebJSAuthFactory';
 import {
   isJidCus,
@@ -352,7 +357,7 @@ export class WhatsappSessionWebJSCore extends WhatsappSession {
 
   protected getWebjsTagsFlag() {
     // Emit 'tag:*' events only when explicitly enabled in session config.
-    // This flag is required for presence.update and message.ack events.
+    // This flag is required for message.ack events.
     // Disabled by default for performance and stability reasons.
     return !!this.sessionConfig?.webjs?.tagsEventsOn;
   }
@@ -684,22 +689,6 @@ export class WhatsappSessionWebJSCore extends WhatsappSession {
     this.whatsapp.on(Events.READY, () => {
       this.qr.save('');
       this.logger.info(`Session '${this.name}' is ready!`);
-    });
-
-    //
-    // Temp fix for hiding "Fresh look" modal
-    // https://github.com/devlikeapro/waha/issues/987
-    //
-    this.whatsapp.on(Events.READY, async () => {
-      try {
-        const hidden = await this.whatsapp.hideUXFreshLook();
-        if (hidden) {
-          this.logger.info('"Fresh look" modal has been hidden');
-        }
-      } catch (err) {
-        this.logger.warn('Failed to hide "Fresh look" modal');
-        this.logger.warn(err, err.stack);
-      }
     });
 
     this.whatsapp.on(Events.AUTHENTICATED, async (args) => {
@@ -1586,6 +1575,8 @@ export class WhatsappSessionWebJSCore extends WhatsappSession {
       name: label.name,
       color: color,
       colorHex: Label.toHex(color),
+      type: label.type,
+      isActive: label.isActive,
     };
   }
 
@@ -1756,6 +1747,59 @@ export class WhatsappSessionWebJSCore extends WhatsappSession {
     const groupChat = (await this.whatsapp.getChatById(id)) as GroupChat;
     // The library setter is inverted - it takes "adminsOnly"
     return groupChat.setAddMembersAdminsOnly(!value);
+  }
+
+  public async getMemberShareHistoryMode(
+    id: string,
+  ): Promise<SettingsMemberShareHistoryMode> {
+    const groupChat = (await this.whatsapp.getChatById(id)) as GroupChat;
+    return {
+      membersCanShareHistory:
+        // @ts-ignore
+        groupChat.groupMetadata.memberShareGroupHistoryMode ===
+        'all_member_share',
+    };
+  }
+
+  @Activity()
+  public async setMemberShareHistoryMode(
+    id: string,
+    value: boolean,
+  ): Promise<boolean> {
+    const groupChat = (await this.whatsapp.getChatById(id)) as GroupChat;
+    // The library setter is inverted - it takes "adminsOnly"
+    return groupChat.setShareHistoryAdminsOnly(!value);
+  }
+
+  @Activity()
+  public async getGroupParticipantTags(
+    id: string,
+  ): Promise<GroupParticipantTag[]> {
+    const groupChat = (await this.whatsapp.getChatById(id)) as GroupChat;
+    const tags = await groupChat.getMemberTags();
+    return tags.map(ToGroupParticipantTag);
+  }
+
+  @Activity()
+  public async setGroupMemberTag(id: string, tag: string): Promise<boolean> {
+    const groupChat = (await this.whatsapp.getChatById(id)) as GroupChat;
+    return groupChat.setMyMemberTag(tag);
+  }
+
+  protected getMyParticipantId(me: MeInfo): string {
+    return me.id;
+  }
+
+  public async getGroupParticipantTag(
+    id: string,
+    participantId: string,
+  ): Promise<GroupParticipantTag> {
+    // Tags are keyed by phone number when the mapping is known
+    if (isLidUser(participantId)) {
+      const result = await this.findPNByLid(participantId);
+      participantId = result.pn || participantId;
+    }
+    return super.getGroupParticipantTag(id, participantId);
   }
 
   @Activity()
@@ -2505,19 +2549,15 @@ export class WhatsappSessionWebJSCore extends WhatsappSession {
     //
     // Presence
     //
-    const tagPresenceNode$ = fromEvent(this.whatsapp, Events.TAG_PRESENCE);
-    const presences$ = tagPresenceNode$.pipe(
-      map(TagPresenceToPresence),
-      filter(Boolean),
-      filter((presence: any) => this.jids.include(presence.id)),
+    const presenceUpdate$ = fromEvent(
+      this.whatsapp.events,
+      'presence.update',
+    ).pipe(
+      map((data: WebJSPresenceUpdate) =>
+        this.toWahaPresences(data.id, data.presences),
+      ),
+      filter((presence) => this.jids.include(presence.id)),
     );
-    const tagChatstateNode$ = fromEvent(this.whatsapp, 'tag:chatstate');
-    const chatstatePresences$ = tagChatstateNode$.pipe(
-      map(TagChatstateToPresence),
-      filter(Boolean),
-      filter((presence: any) => this.jids.include(presence.id)),
-    );
-    const presenceUpdate$ = merge(presences$, chatstatePresences$);
     this.events2.get(WAHAEvents.PRESENCE_UPDATE).switch(presenceUpdate$);
 
     //
@@ -2567,6 +2607,17 @@ export class WhatsappSessionWebJSCore extends WhatsappSession {
     this.events2
       .get(WAHAEvents.GROUP_V2_PARTICIPANTS_JOIN_REQUEST)
       .switch(groupV2ParticipantsJoinRequest$);
+
+    const groupV2ParticipantsTag$ = fromEvent<WebJSGroupMemberTag>(
+      this.whatsapp.events,
+      'group.member-tag',
+    ).pipe(
+      filter((data) => this.jids.include(data.group)),
+      map(ToGroupV2ParticipantsTagEvent),
+    );
+    this.events2
+      .get(WAHAEvents.GROUP_V2_PARTICIPANTS_TAG)
+      .switch(groupV2ParticipantsTag$);
 
     const groupUpdate$ = fromEvent<GroupNotification>(
       this.whatsapp,
